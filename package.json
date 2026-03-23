@@ -81,6 +81,6 @@
   },
   "dependencies": {
     "@prisma/client": "^7.3.0",
-    "prisma-adapter-bun-sqlite": "^0.6.8"
+    "prisma-adapter-bun-sqlite": "^0.7.0"
   }
 }
