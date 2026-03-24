@@ -17,7 +17,7 @@
     }
     .container {
       text-align: center;
-      max-width: 600px;
+      max-width: 640px;
       padding: 40px 20px;
     }
     h1 { font-size: 2.5rem; margin-bottom: 16px; }
@@ -33,7 +33,7 @@
       0%, 100% { transform: translateY(0); }
       50% { transform: translateY(-10px); }
     }
-    .instructions {
+    .instructions, .debug {
       background: rgba(255,255,255,0.15);
       backdrop-filter: blur(10px);
       border-radius: 12px;
@@ -41,7 +41,7 @@
       margin-top: 24px;
       text-align: left;
     }
-    .instructions h3 { margin-bottom: 12px; font-size: 1rem; }
+    .instructions h3, .debug h3 { margin-bottom: 12px; font-size: 1rem; }
     .instructions ol { padding-left: 20px; }
     .instructions li { margin-bottom: 8px; font-size: 0.9rem; opacity: 0.9; }
     code {
@@ -49,7 +49,11 @@
       padding: 2px 6px;
       border-radius: 4px;
       font-size: 0.85rem;
+      word-break: break-all;
     }
+    .debug { font-size: 0.85rem; opacity: 0.95; }
+    .debug ul { padding-left: 18px; margin-top: 8px; }
+    .debug li { margin-bottom: 6px; }
   </style>
 </head>
 <body>
@@ -61,25 +65,47 @@
     <div class="instructions">
       <h3>Testing Instructions</h3>
       <ol>
-        <li>Connect the WebChat channel in your Shogo agent project</li>
-        <li>The chat bubble should appear in the bottom-right corner</li>
-        <li>Click it and send a message to your agent</li>
-        <li>The agent should respond in real-time</li>
+        <li>Run the API (<code>bun run api:dev</code> or <code>bun run dev:all</code>) — default port is <strong>8002</strong>, not 8000.</li>
+        <li>Connect the WebChat channel in your Shogo agent project and copy your <strong>project ID</strong>.</li>
+        <li>Open this file with any static server (e.g. port 8181). The widget loads from the API origin (cross-origin is OK).</li>
+        <li>Click the bubble and send a message; the agent should respond.</li>
       </ol>
+    </div>
+
+    <div class="debug">
+      <h3>If the bubble never appears</h3>
+      <ul>
+        <li><strong>Wrong API URL:</strong> This repo uses <code>http://localhost:8002</code>. Paths like <code>/agent-browser-widget</code> are not part of Shogo WebChat — use the <code>agent-proxy</code> URL below.</li>
+        <li><strong>503 / blocked script:</strong> Usually means the agent runtime was not running; the API can auto-start it on first WebChat request (local dev). Ensure the project exists under <code>workspaces/</code> and the API logs show no startup errors.</li>
+        <li><strong>Override:</strong> Query params <code>?api=http://localhost:8002&amp;project=YOUR_UUID</code></li>
+      </ul>
     </div>
   </div>
 
   <div class="arrow">👇</div>
 
-  <!--
-    Replace the URL below with your actual agent URL.
-    You can get it from the Channels panel after connecting WebChat.
-    
-    If running locally, it will be something like:
-    http://localhost:8002/api/projects/YOUR_PROJECT_ID/agent-proxy
-    
-    Or the direct agent runtime URL (usually port 5200+).
-  -->
-  <script src="http://localhost:6200/agent/channels/webchat/widget.js"></script>
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      var api = (params.get('api') || 'http://localhost:8002').replace(/\/$/, '');
+      var project = params.get('project');
+      if (!project || !/^[0-9a-f-]{36}$/i.test(project)) {
+        console.error(
+          '[test-webchat] Missing or invalid ?project= UUID. Example:\n' +
+          '  http://localhost:8181/test-webchat.html?project=YOUR_PROJECT_ID\n' +
+          'Get the project id from Studio → project → Channels (WebChat).'
+        );
+        return;
+      }
+      var src = api + '/api/projects/' + project + '/agent-proxy/agent/channels/webchat/widget.js';
+      var s = document.createElement('script');
+      s.src = src;
+      s.async = true;
+      s.onerror = function () {
+        console.error('[test-webchat] Failed to load widget from', src, '— check API port (8002), project id, and that the API is running.');
+      };
+      document.body.appendChild(s);
+    })();
+  </script>
 </body>
 </html>

@@ -456,7 +456,16 @@ function generateWidgetScript(agentBaseUrl: string): string {
   if (window.__shogoWebChat) return;
   window.__shogoWebChat = true;
 
-  var AGENT_URL = "${agentBaseUrl}";
+  var AGENT_URL = (function() {
+    var scripts = document.getElementsByTagName("script");
+    var marker = "/agent/channels/webchat/widget.js";
+    for (var i = 0; i < scripts.length; i++) {
+      var src = scripts[i].src || "";
+      var idx = src.indexOf(marker);
+      if (idx !== -1) return src.substring(0, idx);
+    }
+    return "${agentBaseUrl}";
+  })();
   var SESSION_KEY = "shogo_webchat_session";
   var HISTORY_KEY = "shogo_webchat_history";
 

@@ -174,6 +174,47 @@ function getRuntimeManager(): IRuntimeManager {
 }
 
 /**
+ * Local dev only: start (or wait for) the per-project agent-runtime so the embeddable
+ * WebChat script and its follow-up fetches do not get 503 before Studio opens the project.
+ */
+async function ensureLocalAgentRuntimeForWebchat(
+  manager: IRuntimeManager,
+  projectId: string,
+): Promise<{ agentPort: number } | null> {
+  let runtime = manager.status(projectId)
+  if (runtime?.agentPort) {
+    return { agentPort: runtime.agentPort }
+  }
+  try {
+    if (!runtime || runtime.status === 'stopped' || runtime.status === 'error') {
+      console.log(`[AgentProxy] WebChat: auto-starting agent runtime for project ${projectId}`)
+      await manager.start(projectId)
+    } else if (runtime.status === 'starting') {
+      const deadline = Date.now() + 120_000
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 500))
+        runtime = manager.status(projectId)
+        if (runtime?.agentPort) {
+          return { agentPort: runtime.agentPort }
+        }
+        if (runtime?.status === 'error' || runtime?.status === 'stopped') {
+          return null
+        }
+      }
+      return null
+    }
+    runtime = manager.status(projectId)
+    if (runtime?.agentPort) {
+      return { agentPort: runtime.agentPort }
+    }
+    return null
+  } catch (err: any) {
+    console.error(`[AgentProxy] WebChat: failed to start runtime: ${err?.message || err}`)
+    return null
+  }
+}
+
+/**
  * Parse a data URL to extract mediaType and base64 data.
  * Example: "data:image/png;base64,iVBORw0..." -> { mediaType: "image/png", base64Data: "iVBORw0..." }
  *
@@ -707,6 +748,31 @@ process.on('uncaughtException', (err: Error) => {
   // For truly fatal errors (OOM, etc.), still crash — but DB/network errors should not kill the process
 })
 
+// WebChat proxy paths are public (embedded widget on third-party sites).
+// Handle CORS preflight and override CORS headers before the main middleware.
+const WEBCHAT_PROXY_RE = /^\/api\/projects\/[^/]+\/agent-proxy\/agent\/channels\/webchat\//
+app.use('/*', async (c, next) => {
+  if (!WEBCHAT_PROXY_RE.test(c.req.path)) return next()
+
+  if (c.req.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, X-WebChat-Session',
+        'Access-Control-Max-Age': '86400',
+      },
+    })
+  }
+
+  await next()
+
+  c.res.headers.set('Access-Control-Allow-Origin', '*')
+  c.res.headers.delete('Access-Control-Allow-Credentials')
+  c.res.headers.set('Cross-Origin-Resource-Policy', 'cross-origin')
+})
+
 // CORS origins from environment - supports comma-separated list
 // Defaults to localhost for development
 const getAllowedOrigins = (): string[] => {
@@ -745,6 +811,8 @@ app.use('/api/*', csrf({
   origin: (origin, c) => {
     // Allow requests with no origin (server-to-server, mobile apps, curl)
     if (!origin) return true
+    // Skip CSRF for webchat proxy paths (public widget on third-party sites)
+    if (WEBCHAT_PROXY_RE.test(c.req.path)) return true
     const isDevOrLocal = process.env.NODE_ENV !== 'production' || process.env.SHOGO_LOCAL_MODE === 'true'
     if (isDevOrLocal && (origin === 'null' || origin.startsWith('http://localhost:') || origin.startsWith('shogo://'))) {
       return true
@@ -786,10 +854,15 @@ app.use(
       '/api/tools/',
     ]
     if (publicPrefixes.some((p) => path.startsWith(p))) return next()
+    // Skip auth for webchat proxy paths (public widget on third-party sites)
+    if (WEBCHAT_PROXY_RE.test(path)) return next()
     return requireAuth(c, next)
   }
 )
-app.use('/api/projects/:projectId/*', requireProjectAccess)
+app.use('/api/projects/:projectId/*', async (c, next) => {
+  if (WEBCHAT_PROXY_RE.test(c.req.path)) return next()
+  return requireProjectAccess(c, next)
+})
 
 // Better Auth handler - mounted BEFORE other /api/* routes
 // Handles all authentication endpoints: sign-up, sign-in, sign-out, session, OAuth callbacks, etc.
@@ -1803,17 +1876,20 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
   }
 
   const projectId = c.req.param('projectId')
-
-  const userId = await getAuthUserId(c)
-  if (!userId) {
-    return c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401)
-  }
-  const workspaceId = await verifyProjectAccess(userId, projectId)
-  if (!workspaceId) {
-    return c.json({ error: { code: 'forbidden', message: 'No access to this project' } }, 403)
-  }
-
   const path = c.req.path.replace(`/api/projects/${projectId}/agent-proxy`, '') || '/'
+
+  // Webchat paths are public (embedded widget on third-party sites)
+  const isWebchatPath = path.startsWith('/agent/channels/webchat/')
+  if (!isWebchatPath) {
+    const userId = await getAuthUserId(c)
+    if (!userId) {
+      return c.json({ error: { code: 'unauthorized', message: 'Authentication required' } }, 401)
+    }
+    const workspaceId = await verifyProjectAccess(userId, projectId)
+    if (!workspaceId) {
+      return c.json({ error: { code: 'forbidden', message: 'No access to this project' } }, 403)
+    }
+  }
   const qs = new URL(c.req.url).search
 
   let podUrl: string
@@ -1828,11 +1904,19 @@ app.all('/api/projects/:projectId/agent-proxy/*', async (c) => {
     }
   } else {
     const manager = getRuntimeManager()
-    const runtime = manager.status(projectId)
-    if (!runtime || !runtime.agentPort) {
-      return c.json({ error: { code: 'agent_not_running', message: 'Agent runtime is not running for this project' } }, 503)
+    if (isWebchatPath) {
+      const ready = await ensureLocalAgentRuntimeForWebchat(manager, projectId)
+      if (!ready) {
+        return c.json({ error: { code: 'agent_not_running', message: 'Agent runtime is not running for this project' } }, 503)
+      }
+      podUrl = `http://localhost:${ready.agentPort}`
+    } else {
+      const runtime = manager.status(projectId)
+      if (!runtime || !runtime.agentPort) {
+        return c.json({ error: { code: 'agent_not_running', message: 'Agent runtime is not running for this project' } }, 503)
+      }
+      podUrl = `http://localhost:${runtime.agentPort}`
     }
-    podUrl = `http://localhost:${runtime.agentPort}`
   }
 
   const targetUrl = `${podUrl}${path}${qs}`
